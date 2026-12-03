@@ -1,6 +1,12 @@
 {
-  "latest": "5.14",
+  "latest": "5.15",
   "releases": {
+    "5.15": {
+      "title": "Vigia de rede local e Wi-Fi sem economia de energia",
+      "description": "Testa o roteador local a cada minuto, sem depender de Internet ou servidor. Sem resposta, reconecta o Wi-Fi aos 3 min, recarrega o driver aos 8 min e reinicia o Raspberry aos 20 min (no maximo 1 vez a cada 6 h e nunca com PTT no ar). Desliga a economia de energia do Wi-Fi, tira o repetidor do AP de configuracao preso e fecha a janela de SSH tecnico vencida mesmo apos reboot. Nao reinicia o SvxLink nem a rede na instalacao.",
+      "package_url": "https://raw.githubusercontent.com/PU1DES-sketch/SVX-server-Atualiza-ao/main/releases/v5.15.tar.gz",
+      "sha256": "742bd3c08c711267d0078d005e80935a18152f08c372c178e8c6006481b29fa5"
+    },
     "5.14": {
       "title": "Reinicia a placa USB e solta um tom",
       "description": "O volume ja estava aberto. Reinicia a placa de som USB, mantem o alto-falante alto e coloca um tom curto no ar para testar a saida. Nao mexe em Wi-Fi.",

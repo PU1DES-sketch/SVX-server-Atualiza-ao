@@ -1,0 +1,8 @@
+[Unit]
+Description=ProtoRadio vigia de rede local e janela de SSH tecnico
+After=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/repeater-netwatch
+TimeoutStartSec=240
