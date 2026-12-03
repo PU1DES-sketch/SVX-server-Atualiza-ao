@@ -1,6 +1,12 @@
 {
-  "latest": "5.15",
+  "latest": "5.16",
   "releases": {
+    "5.16": {
+      "title": "Botao para desativar o repetidor",
+      "description": "Adiciona em Configuracoes > Manutencao o botao DESATIVAR REPETIDOR. Ele para o SvxLink e solta PTT e cooler: nada transmite, nem repeticao, nem ID, nem hora certa. Continua desativado depois de reboot, autocura, TOT ou atualizacao, ate alguem clicar em Reativar no painel. Raspberry, Wi-Fi, painel e acesso tecnico continuam funcionando. A instalacao nao desativa nada sozinha.",
+      "package_url": "https://raw.githubusercontent.com/PU1DES-sketch/SVX-server-Atualiza-ao/main/releases/v5.16.tar.gz",
+      "sha256": "db51ae5712834acff6e8079732f28949130d07a9186cc4d75246448411a419b4"
+    },
     "5.15": {
       "title": "Vigia de rede local e Wi-Fi sem economia de energia",
       "description": "Testa o roteador local a cada minuto, sem depender de Internet ou servidor. Sem resposta, reconecta o Wi-Fi aos 3 min, recarrega o driver aos 8 min e reinicia o Raspberry aos 20 min (no maximo 1 vez a cada 6 h e nunca com PTT no ar). Desliga a economia de energia do Wi-Fi, tira o repetidor do AP de configuracao preso e fecha a janela de SSH tecnico vencida mesmo apos reboot. Nao reinicia o SvxLink nem a rede na instalacao.",
