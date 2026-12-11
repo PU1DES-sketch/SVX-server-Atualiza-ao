@@ -1,6 +1,12 @@
 {
-  "latest": "5.16",
+  "latest": "5.17",
   "releases": {
+    "5.17": {
+      "title": "Repetidor desativado aparece como HIBERNANDO",
+      "description": "O repetidor avisa o servidor a cada minuto se esta normal ou desativado pelo painel. Quando esta desativado, o servidor mostra HIBERNANDO em vez de OFFLINE. OFFLINE fica so para quem nao da sinal. Inclui o botao DESATIVAR REPETIDOR da 5.16 para quem ainda nao tem. Nao reinicia o SvxLink, a rede nem o Raspberry, e nao reativa o repetidor.",
+      "package_url": "https://raw.githubusercontent.com/PU1DES-sketch/SVX-server-Atualiza-ao/main/releases/v5.17.tar.gz",
+      "sha256": "fba3c53ef4e6f1f29b8c7175ebfcfd0a497c3bf1d3a6c22ab62234a343d6adcc"
+    },
     "5.16": {
       "title": "Botao para desativar o repetidor",
       "description": "Adiciona em Configuracoes > Manutencao o botao DESATIVAR REPETIDOR. Ele para o SvxLink e solta PTT e cooler: nada transmite, nem repeticao, nem ID, nem hora certa. Continua desativado depois de reboot, autocura, TOT ou atualizacao, ate alguem clicar em Reativar no painel. Raspberry, Wi-Fi, painel e acesso tecnico continuam funcionando. A instalacao nao desativa nada sozinha.",

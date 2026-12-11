@@ -1,0 +1,6 @@
+[Unit]
+Description=ProtoRadio - avisa o estado do repetidor ao servidor
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/repeater-status-report

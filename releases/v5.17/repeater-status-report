@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+# ProtoRadio v5.17 - avisa o servidor, a cada minuto, se o repetidor esta normal ou hibernando (desativado pelo painel).
+import json, os, subprocess, sys, urllib.parse, urllib.request
+
+FLAG = "/etc/repeater/tx_disabled"
+URL = "https://protoradio.sitiorecantodocamara.com.br/version_report.php"
+
+try:
+    cfg = json.load(open("/etc/repeater/config.json", encoding="utf-8"))
+    version = open("/etc/repeater/version", encoding="utf-8").read().strip()
+except (OSError, ValueError) as err:
+    sys.exit("config: %s" % err)
+base = str(cfg.get("callsign", "")).strip().upper()
+auth = str(cfg.get("server_pass", "")).strip()
+if not (base and auth and version):
+    sys.exit("faltam dados no config.json")
+ips = subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
+mode = "hibernando" if os.path.exists(FLAG) else "normal"
+data = urllib.parse.urlencode({
+    "callsign": base if base.endswith("-R") else base + "-R",
+    "auth": auth, "version": version, "ip": ips[0] if ips else "", "mode": mode,
+}).encode()
+try:
+    with urllib.request.urlopen(urllib.request.Request(str(cfg.get("status_url") or URL), data=data), timeout=10) as resp:
+        print(mode, resp.status)
+except OSError as err:
+    sys.exit("servidor: %s" % err)

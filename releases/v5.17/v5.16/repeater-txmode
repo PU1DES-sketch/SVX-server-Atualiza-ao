@@ -1,0 +1,57 @@
+#!/bin/sh
+# ProtoRadio v5.16 - modo repetidor desativado (TX bloqueado)
+# disable: para o SvxLink e solta PTT e cooler. Nada transmite: nem repeticao, nem ID, nem hora certa.
+#          A trava /etc/repeater/tx_disabled sobrevive a reboot, autocura, TOT e atualizacoes.
+# enable:  remove a trava e liga o SvxLink de novo.
+# status:  mostra o estado em JSON.
+FLAG=/etc/repeater/tx_disabled
+PTT=/sys/class/gpio/gpio534/value
+LOG=/var/log/repeater-txmode.log
+
+log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG"; }
+
+cooler_gpio() {
+  python3 -c 'import json; print(json.load(open("/etc/repeater/config.json")).get("gpio_cooler", "530"))' 2>/dev/null || echo 530
+}
+
+unkey() {
+  [ -w "$PTT" ] && echo 0 >"$PTT" 2>/dev/null || true
+  c="$(cooler_gpio | tr -dc '0-9')"
+  [ -n "$c" ] && [ -w "/sys/class/gpio/gpio$c/value" ] && echo 0 >"/sys/class/gpio/gpio$c/value" 2>/dev/null || true
+}
+
+status() {
+  if [ -f "$FLAG" ]; then d=true; since="$(head -n1 "$FLAG")"; else d=false; since=""; fi
+  if systemctl is-active --quiet svxlink; then s=true; else s=false; fi
+  printf '{"ok":true,"disabled":%s,"since":"%s","svxlink_active":%s,"ptt":"%s"}\n' \
+    "$d" "$since" "$s" "$(cat "$PTT" 2>/dev/null)"
+}
+
+case "${1:-status}" in
+  disable)
+    mkdir -p /etc/repeater
+    date '+%d/%m/%Y %H:%M:%S' >"$FLAG"
+    systemctl stop svxlink >/dev/null 2>&1 || true
+    unkey
+    sleep 1
+    unkey
+    log "repetidor DESATIVADO (TX bloqueado) ${2:-}"
+    status
+    ;;
+  enable)
+    rm -f "$FLAG"
+    unkey
+    systemctl reset-failed svxlink >/dev/null 2>&1 || true
+    systemctl start svxlink >/dev/null 2>&1 || true
+    log "repetidor REATIVADO ${2:-}"
+    sleep 2
+    status
+    ;;
+  status)
+    status
+    ;;
+  *)
+    echo "Uso: $0 {status|disable|enable}" >&2
+    exit 1
+    ;;
+esac
