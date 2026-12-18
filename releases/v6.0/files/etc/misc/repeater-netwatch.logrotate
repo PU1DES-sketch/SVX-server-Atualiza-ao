@@ -1,0 +1,8 @@
+/var/log/repeater-netwatch.log {
+    weekly
+    rotate 4
+    maxsize 512k
+    missingok
+    notifempty
+    compress
+}
