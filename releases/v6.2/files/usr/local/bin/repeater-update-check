@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+
+CHANNEL="$(head -n1 /etc/repeater/update_manifest_url 2>/dev/null | tr -d " \r\n" || true)"
+MANIFEST_URL="${REPEATER_UPDATE_MANIFEST_URL:-${CHANNEL:-https://raw.githubusercontent.com/PU1DES-sketch/SVX-server-Atualiza-ao/main/releases/manifest.json}}"
+CURRENT="$(cat /etc/repeater/version 2>/dev/null || echo 2.5)"
+TMP="$(mktemp)"
+
+curl -fsSL "$MANIFEST_URL" -o "$TMP"
+python3 - "$CURRENT" "$TMP" <<'PY'
+import json, sys
+current = sys.argv[1]
+manifest = json.load(open(sys.argv[2], encoding="utf-8"))
+latest = manifest.get("latest", "")
+releases = manifest.get("releases", {})
+info = releases.get(latest, {})
+print(json.dumps({
+    "current": current,
+    "latest": latest,
+    "update_available": latest != current,
+    "title": info.get("title", ""),
+    "description": info.get("description", ""),
+    "package_url": info.get("package_url", ""),
+    "sha256": info.get("sha256", ""),
+}, ensure_ascii=False))
+PY

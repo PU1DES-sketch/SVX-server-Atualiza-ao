@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""Build native SvxLink logics for the ProtoRadio MultiLink setup.
+
+Each enabled Link is one radio doing RX and TX (simplex), so it becomes a
+SimplexLogic, never a RepeaterLogic. Routing uses one SvxLink LINK section per
+pair of logics, because a SvxLink link is bidirectional and does not chain:
+audio received by Link 1 reaches the logics paired with Link 1 only.
+
+Rotas geradas:
+  Master <-> Link N                 sempre que o Link N estiver ativo
+  Rede (refletor) <-> Link N        se "link_to_network" estiver marcado
+  Link N <-> Link M                 se os DOIS estiverem com "link_to_links"
+
+Uso:
+  repeater-apply-multilink          painel: falha se um Link ativo estiver incompleto
+  repeater-apply-multilink --boot   antes do SvxLink iniciar: pula o Link com
+                                    problema (USB ausente) e mantem o Master no ar
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+CONFIG = Path(os.environ.get('MULTILINK_CONFIG', '/etc/repeater/config.json'))
+LINKS = Path(os.environ.get('MULTILINK_LINKS', '/etc/repeater/links.json'))
+SVX = Path(os.environ.get('MULTILINK_SVX', '/etc/svxlink/svxlink.conf'))
+EVENT_DIR = Path(os.environ.get('MULTILINK_EVENT_DIR', '/usr/share/svxlink/events.d/local'))
+BASE_EVENT = Path(os.environ.get('MULTILINK_BASE_EVENT', '/usr/share/svxlink/events.d/SimplexLogic.tcl'))
+LOG = Path(os.environ.get('MULTILINK_LOG', '/var/log/repeater-multilink.log'))
+DRY_RUN = os.environ.get('MULTILINK_DRY_RUN') == '1'
+BOOT = '--boot' in sys.argv[1:]
+
+# Pinos BCM que nascem em 0 V no boot e não têm função especial (sysfs = 512 + BCM).
+SAFE_BCM = {12, 13, 16, 17, 19, 20, 21, 24, 25, 26, 27}
+
+# Seções antigas que esta versão substitui.
+LEGACY_SECTIONS = ['ProtoRadioMultiLink']
+
+# Sem roger beep, sem identificação e sem mensagens próprias no Link:
+# o Link só leva o áudio do Master/rede e traz o áudio recebido.
+EVENT_OVERRIDES = '''
+# --- ProtoRadio MultiLink: Link mudo (sem beep, sem ID) ---
+namespace eval {logic} {{
+  proc startup args {{}}
+  proc manual_identification args {{}}
+  proc send_short_ident args {{}}
+  proc send_long_ident args {{}}
+  proc send_rgr_sound args {{}}
+  proc every_minute args {{}}
+}}
+'''
+
+
+class LinkError(Exception):
+    pass
+
+
+def log(message: str) -> None:
+    print(f'ProtoRadio MultiLink: {message}', file=sys.stderr)
+    if DRY_RUN:
+        return
+    try:
+        with LOG.open('a', encoding='utf-8') as handle:
+            from datetime import datetime
+            handle.write(f'{datetime.now():%Y-%m-%d %H:%M:%S} {message}\n')
+    except OSError:
+        pass
+
+
+def fail(message: str) -> None:
+    log(message)
+    raise SystemExit(1)
+
+
+def read_json(path: Path, required: bool = True) -> dict:
+    try:
+        value = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        if required:
+            fail(f'arquivo ausente: {path}')
+        return {}
+    except (OSError, json.JSONDecodeError) as error:
+        fail(f'nao foi possivel ler {path}: {error}')
+    if not isinstance(value, dict):
+        fail(f'arquivo invalido: {path}')
+    return value
+
+
+def set_value(text: str, section: str, key: str, value: str) -> str:
+    section_re = re.compile(r'(^\[' + re.escape(section) + r'\]\s*$)(.*?)(?=^\[|\Z)', re.M | re.S)
+    match = section_re.search(text)
+    line = f'{key}={value}'
+    if not match:
+        return text.rstrip() + f'\n\n[{section}]\n{line}\n'
+    body = match.group(2)
+    key_re = re.compile(r'^' + re.escape(key) + r'\s*=.*$', re.M)
+    if key_re.search(body):
+        body = key_re.sub(line, body, count=1)
+    else:
+        body += ('' if not body or body.endswith('\n') else '\n') + line + '\n'
+    return text[:match.start(2)] + body + text[match.end(2):]
+
+
+def get_value(text: str, section: str, key: str) -> str:
+    match = re.search(r'^\[' + re.escape(section) + r'\]\s*$(.*?)(?=^\[|\Z)', text, re.M | re.S)
+    if not match:
+        return ''
+    found = re.search(r'^' + re.escape(key) + r'\s*=(.*)$', match.group(1), re.M)
+    return found.group(1).strip() if found else ''
+
+
+def remove_section(text: str, section: str) -> str:
+    return re.sub(r'^\[' + re.escape(section) + r'\]\s*$.*?(?=^\[|\Z)', '', text, flags=re.M | re.S).rstrip() + '\n'
+
+
+def generated_sections(text: str) -> list:
+    names = re.findall(r'^\[((?:Link\dLogic|RxLink\d|TxLink\d|ML_[A-Za-z0-9_]+))\]\s*$', text, re.M)
+    return names + LEGACY_SECTIONS
+
+
+def resolve_card(identity: str) -> int:
+    if identity.startswith('/dev/'):
+        target = os.path.realpath(identity)
+        match = re.search(r'controlC(\d+)$', target)
+    else:
+        match = None
+    if not match:
+        raise LinkError(f'placa USB nao encontrada: {identity}')
+    card = int(match.group(1))
+    if not Path(f'/dev/snd/pcmC{card}D0c').exists() or not Path(f'/dev/snd/pcmC{card}D0p').exists():
+        raise LinkError(f'placa USB sem entrada e saida: {identity}')
+    return card
+
+
+def reserved_gpio(text: str, config: dict) -> set:
+    pins = set(re.findall(r'^(?:GPIO_SQL_PIN|PTT_PIN)\s*=\s*!?gpio(\d+)', text, re.M))
+    cooler = str(config.get('gpio_cooler', '')).strip()
+    if cooler.isdigit():
+        pins.add(cooler)
+    return pins
+
+
+def set_pull(pin: str, active_low: bool) -> None:
+    """Resistor interno do COS do lado 'fechado': cabo solto = squelch fechado.
+    COS normal (3,3 V = recebendo) -> pull-down; COS invertido -> pull-up."""
+    if DRY_RUN:
+        return
+    subprocess.run(['pinctrl', 'set', str(int(pin) - 512), 'ip', 'pu' if active_low else 'pd'],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def prepare_gpio(pin: str, direction: str) -> None:
+    """Exporta o GPIO do Link pelo sysfs, como o Master usa. PTT sempre nasce em 0
+    e e sempre ativo em 3,3 V: um PTT ativo em 0 V transmitiria durante o boot."""
+    if DRY_RUN:
+        return
+    base = Path('/sys/class/gpio')
+    node = base / f'gpio{pin}'
+    if not node.exists():
+        try:
+            (base / 'export').write_text(pin)
+        except OSError as error:
+            raise LinkError(f'nao foi possivel exportar gpio{pin}: {error}')
+    try:
+        (node / 'direction').write_text('low' if direction == 'out' else 'in')
+    except OSError as error:
+        raise LinkError(f'nao foi possivel configurar gpio{pin}: {error}')
+    for name in ('value', 'direction'):
+        subprocess.run(['chgrp', 'gpio', str(node / name)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(['chmod', 'g+rw', str(node / name)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def apply_mixer(card: int, gain: int, volume: int) -> None:
+    """Mesma escala do Master (Mic 0-28, Speaker 0-30). Melhor esforço."""
+    if DRY_RUN:
+        return
+    mic = str(round(gain * 28 / 100))
+    spk = str(round(volume * 30 / 100))
+    for args in (['Mic', 'capture', mic, 'cap'], ['Speaker', spk, 'unmute'], ['Auto Gain Control', 'off']):
+        subprocess.run(['amixer', '-c', str(card), 'set'] + args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def write_link_event(logic: str) -> None:
+    if DRY_RUN:
+        return
+    if not BASE_EVENT.exists():
+        raise LinkError(f'manipulador padrao nao encontrado: {BASE_EVENT}')
+    EVENT_DIR.mkdir(parents=True, exist_ok=True)
+    body = BASE_EVENT.read_text(encoding='utf-8').replace('SimplexLogic', logic)
+    target = EVENT_DIR / f'{logic}.tcl'
+    target.write_text(body + EVENT_OVERRIDES.format(logic=logic), encoding='utf-8')
+    os.chmod(target, 0o644)
+
+
+def link_block(position: int, link: dict, device: str, callsign: str, pins: tuple) -> str:
+    cos, ptt = pins
+    cos_pin = ('!' if link.get('cos_active_low') else '') + f'gpio{cos}'
+    tot = int(link.get('tot_seconds') or 100)
+    logic = f'Link{position}Logic'
+    # CALLSIGN é exigido pelo SvxLink, mas nunca é transmitido (ID desligado).
+    return f'''
+[{logic}]
+TYPE=Simplex
+RX=RxLink{position}
+TX=TxLink{position}
+CALLSIGN={callsign}L{position}
+MODULES=
+MUTE_RX_ON_TX=1
+RGR_SOUND_DELAY=-1
+SHORT_IDENT_INTERVAL=0
+LONG_IDENT_INTERVAL=0
+IDENT_ONLY_AFTER_TX=0
+EVENT_HANDLER=/usr/share/svxlink/events.tcl
+DEFAULT_LANG=pt_BR
+
+[RxLink{position}]
+TYPE=Local
+AUDIO_DEV=alsa:{device}
+AUDIO_CHANNEL=0
+SQL_DET=GPIO
+GPIO_SQL_PIN={cos_pin}
+SQL_INVERTED=0
+SQL_START_DELAY=0
+SQL_DELAY=0
+SQL_HANGTIME=300
+SQL_TIMEOUT={tot}
+
+[TxLink{position}]
+TYPE=Local
+AUDIO_DEV=alsa:{device}
+AUDIO_CHANNEL=0
+PTT_TYPE=GPIO
+PTT_PIN=gpio{ptt}
+TIMEOUT={tot}
+TX_DELAY=150
+PREEMPHASIS=0
+'''
+
+
+def link_section(name: str, logics: list) -> str:
+    entries = ','.join(f'{logic}::' for logic in logics)
+    return f'\n[{name}]\nCONNECT_LOGICS={entries}\nDEFAULT_ACTIVE=1\nTIMEOUT=0\n'
+
+
+def allow_svxlink_read_config() -> None:
+    """O evento do cooler (dentro do SvxLink, usuario svxlink) le o config.json,
+    que e root:www-data 0660. Sem esta leitura o cooler nunca liga."""
+    if DRY_RUN:
+        return
+    subprocess.run(['setfacl', '-m', 'u:svxlink:r', str(CONFIG)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def main() -> None:
+    allow_svxlink_read_config()
+    config = read_json(CONFIG)
+    data = read_json(LINKS, required=False) or {'links': [{}, {}, {}]}
+    links = data.get('links')
+    if not isinstance(links, list) or len(links) != 3:
+        fail('configuracao de Links invalida')
+    try:
+        original = SVX.read_text(encoding='utf-8')
+    except OSError as error:
+        fail(f'nao foi possivel ler SvxLink: {error}')
+
+    text = original
+    for section in generated_sections(text):
+        text = remove_section(text, section)
+    if not DRY_RUN and EVENT_DIR.exists():
+        for old in EVENT_DIR.glob('Link[0-9]Logic.tcl'):
+            old.unlink()
+
+    callsign = re.sub(r'[^A-Z0-9]', '', str(config.get('callsign', '')).upper()) or 'PROTORADIO'
+    reserved = reserved_gpio(text, config)
+    used_pins = set()
+    used_cards = {str(config.get("master_audio_identity") or ""): "Master"}
+    active = {}   # position -> link dict
+    problems = []
+    for position, link in enumerate(links, start=1):
+        if not isinstance(link, dict) or not link.get('enabled'):
+            continue
+        try:
+            identity = str(link.get('audio_identity') or link.get('audio_device') or '').strip()
+            cos = str(link.get('cos_gpio', '')).strip()
+            ptt = str(link.get('ptt_gpio', '')).strip()
+            if not identity or not cos or not ptt:
+                raise LinkError(f'Link {position} ativo precisa de placa USB, COS e PTT')
+            if not re.fullmatch(r'\d{1,3}', cos) or not re.fullmatch(r'\d{1,3}', ptt) or cos == ptt:
+                raise LinkError(f'GPIO invalido no Link {position}')
+            for pin in (cos, ptt):
+                if int(pin) - 512 not in SAFE_BCM:
+                    raise LinkError(f'Link {position}: gpio{pin} nao e um pino seguro (escolha outro no painel)')
+                if pin in reserved:
+                    raise LinkError(f'Link {position}: gpio{pin} pertence ao Master')
+                if pin in used_pins:
+                    raise LinkError(f'Link {position}: gpio{pin} ja usado por outro Link')
+            if identity in used_cards:
+                raise LinkError(f"Link {position}: a placa USB ja pertence ao {used_cards[identity]}")
+            card = 0 if DRY_RUN else resolve_card(identity)
+            prepare_gpio(cos, 'in')
+            set_pull(cos, bool(link.get('cos_active_low')))
+            prepare_gpio(ptt, 'out')
+            apply_mixer(card, int(link.get('input_gain', 50)), int(link.get('output_volume', 50)))
+            write_link_event(f'Link{position}Logic')
+        except LinkError as error:
+            if not BOOT:
+                fail(str(error))
+            problems.append(f'Link {position} desligado nesta partida: {error}')
+            continue
+        used_pins.update((cos, ptt))
+        used_cards[identity] = f"Link {position}"
+        text += link_block(position, link, f'plughw:{card},0', callsign, (cos, ptt))
+        active[position] = link
+
+    logics = [l.strip() for l in get_value(text, 'GLOBAL', 'LOGICS').split(',') if l.strip()]
+    logics = [l for l in logics if not re.fullmatch(r'Link\d+Logic', l)]
+    if 'RepeaterLogic' not in logics:
+        logics.insert(0, 'RepeaterLogic')
+    reflector = 'ReflectorLogic' in logics
+    link_sections = [l.strip() for l in get_value(text, 'GLOBAL', 'LINKS').split(',') if l.strip()]
+    link_sections = [l for l in link_sections if not l.startswith('ML_') and l not in LEGACY_SECTIONS]
+
+    routes = []
+    for position, link in active.items():
+        logic = f'Link{position}Logic'
+        logics.append(logic)
+        text += link_section(f'ML_M_L{position}', ['RepeaterLogic', logic])
+        link_sections.append(f'ML_M_L{position}')
+        routes.append(f'Master<->L{position}')
+        if reflector and link.get('link_to_network', True):
+            text += link_section(f'ML_R_L{position}', ['ReflectorLogic', logic])
+            link_sections.append(f'ML_R_L{position}')
+            routes.append(f'Rede<->L{position}')
+    positions = sorted(active)
+    for i, a in enumerate(positions):
+        for b in positions[i + 1:]:
+            if active[a].get('link_to_links') and active[b].get('link_to_links'):
+                text += link_section(f'ML_L{a}_L{b}', [f'Link{a}Logic', f'Link{b}Logic'])
+                link_sections.append(f'ML_L{a}_L{b}')
+                routes.append(f'L{a}<->L{b}')
+
+    text = set_value(text, 'GLOBAL', 'LOGICS', ','.join(logics))
+    text = set_value(text, 'GLOBAL', 'LINKS', ','.join(link_sections))
+    text = re.sub(r'\n{3,}', '\n\n', text)
+
+    for problem in problems:
+        log(problem)
+    summary = 'MultiLink aplicado: ' + (', '.join(routes) if routes else 'nenhum Link ativo')
+    if DRY_RUN:
+        sys.stdout.write(text)
+        print(summary, file=sys.stderr)
+        return
+    if text != original:
+        SVX.with_name(SVX.name + '.bak-multilink').write_text(original, encoding='utf-8')
+        tmp = SVX.with_name(SVX.name + '.tmp-multilink')
+        tmp.write_text(text, encoding='utf-8')
+        os.chmod(tmp, os.stat(SVX).st_mode & 0o777)
+        os.replace(tmp, SVX)
+    log(summary)
+    print(summary)
+
+
+if __name__ == '__main__':
+    main()

@@ -1,6 +1,12 @@
 {
-  "latest": "6.1",
+  "latest": "6.2",
   "releases": {
+    "6.2": {
+      "title": "Pinos e placas dos Links sem conflito",
+      "description": "Pino ou placa USB ja em uso some dos outros menus. Trocar de aba nao perde mais o que ainda nao foi salvo. Link ativo sem placa ou sem pino nao e salvo, e o aviso diz o que falta ou qual Link ja usa. Pino do cooler agora aparece como Pino 11 - GPIO 529. Nao mexe em Wi-Fi, senhas, indicativo nem acesso tecnico, e nao reativa repetidor desativado. Reinicia o SvxLink uma vez.",
+      "package_url": "https://raw.githubusercontent.com/PU1DES-sketch/SVX-server-Atualiza-ao/main/releases/v6.2.tar.gz",
+      "sha256": "3f7478d81a3f1340e66bf549ccaf79279e39b9b17b19c9c40c407e784139f297"
+    },
     "6.1": {
       "title": "Volume do TX corrigido, tom de teste e 3 Links",
       "description": "Aplica o volume do painel na placa USB sempre que o SvxLink inicia (antes so ao salvar, e a placa podia ficar muda). Novo botao TESTAR AUDIO DO TX, que funciona mesmo com o repetidor desativado. Com uma unica placa USB, ela e reconhecida sozinha. Traz o modelo com Master + 3 Links, que entram desligados. Nao mexe em Wi-Fi, senhas, indicativo nem acesso tecnico, e nao reativa repetidor desativado. Reinicia o SvxLink uma vez.",
