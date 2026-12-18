@@ -1,0 +1,200 @@
+#!/bin/sh
+# ProtoRadio - vigia de rede local (v5.15)
+# Roda a cada minuto pelo repeater-netwatch.timer.
+#
+# So testa o roteador local (gateway). Internet e servidor NAO contam.
+# Escada quando o gateway para de responder:
+#   3 min  -> reativa a conexao Wi-Fi
+#   8 min  -> recarrega o driver do Wi-Fi (brcmfmac)
+#   20 min -> reinicia o Raspberry (no maximo 1 vez a cada 6 h, nunca com PTT no ar)
+#   depois -> tenta reativar a cada 30 min
+# Durante as acoes o repeater-wifi-fallback fica pausado, para nao subir o AP de configuracao.
+# Se o AP de configuracao estiver no ar ha 30 min, sem ninguem conectado,
+# e o repetidor ja tiver funcionado num Wi-Fi salvo, volta para esse Wi-Fi.
+# Tambem fecha a janela de SSH tecnico vencida (o timer original se perde no reboot).
+
+PERSIST=/var/lib/repeater/netwatch   # sobrevive ao reboot: gw, con, gw_ok, last_reboot
+RUNDIR=/run/repeater-netwatch        # zera no boot: fail_since, step, last_action, hotspot_since
+LOG=/var/log/repeater-netwatch.log
+PTT=/sys/class/gpio/gpio534/value
+MAINT_UNTIL=/var/lib/repeater/maintenance_ssh_until
+FALLBACK=repeater-wifi-fallback.service
+STEP1_MIN=3
+STEP2_MIN=8
+REBOOT_MIN=20
+REPEAT_MIN=30
+REBOOT_GAP_MIN=360
+HOTSPOT_MAX_MIN=30
+DRY_RUN="${NETWATCH_DRY_RUN:-0}"
+
+mkdir -p "$PERSIST" "$RUNDIR"
+now="$(date +%s)"
+
+log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG"; }
+num() { [ -s "$1" ] && tr -dc '0-9' <"$1" || true; }
+txt() { [ -s "$1" ] && head -n1 "$1" || true; }
+run() {
+  if [ "$DRY_RUN" = "1" ]; then log "[teste] $*"; return 0; fi
+  "$@" >>"$LOG" 2>&1
+}
+
+# ---------------------------------------------------------------- SSH tecnico
+if [ -s "$MAINT_UNTIL" ]; then
+  until_epoch="$(num "$MAINT_UNTIL")"
+  if [ -n "$until_epoch" ] && [ "$now" -ge "$until_epoch" ]; then
+    log "janela de SSH tecnico vencida; desligando o SSH"
+    if [ "$DRY_RUN" != "1" ]; then
+      /usr/local/bin/repeater-maint-ssh disable >/dev/null 2>&1 || true
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------- rede
+[ -f "$PERSIST/disabled" ] && exit 0
+
+wifi_connected() {
+  [ "$(nmcli -t -f DEVICE,STATE dev status 2>/dev/null | awk -F: '$1=="wlan0"{print $2; exit}')" = "connected" ]
+}
+
+# Pausa o fallback, executa a acao, espera conectar e devolve o fallback
+with_fallback_paused() {
+  if [ "$DRY_RUN" = "1" ]; then log "[teste] pausaria $FALLBACK"; "$@"; return 0; fi
+  systemctl stop "$FALLBACK" >/dev/null 2>&1 || true
+  "$@"
+  i=0
+  while [ "$i" -lt 18 ]; do
+    wifi_connected && break
+    sleep 5
+    i=$((i + 1))
+  done
+  if wifi_connected; then log "Wi-Fi conectado"; else log "Wi-Fi ainda sem conexao"; fi
+  systemctl start "$FALLBACK" >/dev/null 2>&1 || true
+}
+
+con_up() {
+  con="$(txt "$PERSIST/con")"
+  if [ -n "$con" ]; then
+    run nmcli con up "$con" ifname wlan0
+  else
+    run nmcli dev connect wlan0
+  fi
+}
+
+# AP de configuracao no ar
+if nmcli -t -f NAME,DEVICE con show --active 2>/dev/null | grep -q '^Hotspot:'; then
+  rm -f "$RUNDIR/fail_since" "$RUNDIR/step" "$RUNDIR/last_action"
+  hs="$(num "$RUNDIR/hotspot_since")"
+  if [ -z "$hs" ]; then
+    printf '%s\n' "$now" >"$RUNDIR/hotspot_since"
+    log "AP de configuracao no ar"
+    exit 0
+  fi
+  [ -f "$PERSIST/gw_ok" ] && [ -s "$PERSIST/con" ] || exit 0
+  [ $(( (now - hs) / 60 )) -ge "$HOTSPOT_MAX_MIN" ] || exit 0
+  if ip neigh show dev wlan0 2>/dev/null | grep -E '^192\.168\.4\.' | grep -qE 'REACHABLE|DELAY|PROBE'; then
+    exit 0
+  fi
+  log "AP de configuracao ha mais de $HOTSPOT_MAX_MIN min sem cliente; voltando para o Wi-Fi $(txt "$PERSIST/con")"
+  printf '%s\n' "$now" >"$RUNDIR/hotspot_since"
+  hotspot_down() { run nmcli con down Hotspot; sleep 3; con_up; }
+  with_fallback_paused hotspot_down
+  exit 0
+fi
+rm -f "$RUNDIR/hotspot_since"
+
+route="$(ip -4 route show default 2>/dev/null | head -n1)"
+gw="$(printf '%s\n' "$route" | awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}')"
+dev="$(printf '%s\n' "$route" | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+[ -n "$gw" ] || gw="$(txt "$PERSIST/gw")"
+[ -n "$dev" ] || dev="$(txt "$PERSIST/dev")"
+
+# So age em Wi-Fi. Cabo ou outra interface: nao mexe.
+[ -z "$dev" ] || [ "$dev" = "wlan0" ] || exit 0
+
+remember() {
+  printf '%s\n' "$gw" >"$PERSIST/gw"
+  printf '%s\n' "wlan0" >"$PERSIST/dev"
+  con="$(nmcli -t -f NAME,DEVICE con show --active 2>/dev/null | awk -F: '$2=="wlan0" && $1!="Hotspot"{print $1; exit}')"
+  [ -n "$con" ] && printf '%s\n' "$con" >"$PERSIST/con"
+}
+
+# Ainda nao viu o gateway responder: nao age (evita falso alarme em roteador que bloqueia ping)
+if [ ! -f "$PERSIST/gw_ok" ]; then
+  if [ -n "$gw" ] && ping -c 2 -W 2 "$gw" >/dev/null 2>&1; then
+    remember
+    touch "$PERSIST/gw_ok"
+    log "gateway $gw respondeu; vigia ativo (Wi-Fi $(txt "$PERSIST/con"))"
+  fi
+  exit 0
+fi
+
+if [ -n "$gw" ] && ping -c 3 -W 2 "$gw" >/dev/null 2>&1; then
+  remember
+  since="$(num "$RUNDIR/fail_since")"
+  [ -n "$since" ] && log "rede voltou apos $(( (now - since) / 60 )) min sem o gateway $gw"
+  rm -f "$RUNDIR/fail_since" "$RUNDIR/step" "$RUNDIR/last_action"
+  exit 0
+fi
+
+since="$(num "$RUNDIR/fail_since")"
+if [ -z "$since" ]; then
+  printf '%s\n' "$now" >"$RUNDIR/fail_since"
+  log "gateway ${gw:-?} sem resposta (rota: ${route:-nenhuma})"
+  exit 0
+fi
+
+elapsed=$(( (now - since) / 60 ))
+step="$(num "$RUNDIR/step")"; step="${step:-0}"
+last_action="$(num "$RUNDIR/last_action")"; last_action="${last_action:-0}"
+mark() { printf '%s\n' "$1" >"$RUNDIR/step"; printf '%s\n' "$now" >"$RUNDIR/last_action"; }
+
+reload_driver() {
+  for m in brcmfmac_wcc brcmfmac_cyw brcmfmac_bca brcmfmac; do
+    if lsmod | grep -q "^$m "; then run modprobe -r "$m"; fi
+  done
+  sleep 3
+  run modprobe brcmfmac
+  sleep 15
+  con_up
+}
+
+if [ "$elapsed" -ge "$REBOOT_MIN" ] && [ "$step" -lt 3 ]; then
+  last_reboot="$(num "$PERSIST/last_reboot")"; last_reboot="${last_reboot:-0}"
+  if [ $(( (now - last_reboot) / 60 )) -lt "$REBOOT_GAP_MIN" ]; then
+    log "passo 3 adiado: ja reiniciou ha menos de $((REBOOT_GAP_MIN / 60)) h; seguindo so com reconexao"
+    mark 3
+    with_fallback_paused con_up
+    exit 0
+  fi
+  if [ -r "$PTT" ] && [ "$(cat "$PTT" 2>/dev/null)" = "1" ]; then
+    log "passo 3 aguardando: PTT no ar"
+    exit 0
+  fi
+  log "passo 3: reiniciando o Raspberry ($elapsed min sem o gateway ${gw:-?})"
+  mark 3
+  printf '%s\n' "$now" >"$PERSIST/last_reboot"
+  sync
+  run systemctl reboot
+  exit 0
+fi
+
+if [ "$elapsed" -ge "$STEP2_MIN" ] && [ "$step" -lt 2 ]; then
+  log "passo 2: recarregando o driver do Wi-Fi ($elapsed min sem rede)"
+  mark 2
+  with_fallback_paused reload_driver
+  exit 0
+fi
+
+if [ "$elapsed" -ge "$STEP1_MIN" ] && [ "$step" -lt 1 ]; then
+  log "passo 1: reativando o Wi-Fi $(txt "$PERSIST/con") ($elapsed min sem rede)"
+  mark 1
+  with_fallback_paused con_up
+  exit 0
+fi
+
+if [ "$step" -ge 3 ] && [ $(( (now - last_action) / 60 )) -ge "$REPEAT_MIN" ]; then
+  log "nova tentativa de reativar o Wi-Fi ($elapsed min sem rede)"
+  mark 3
+  with_fallback_paused con_up
+fi
+exit 0

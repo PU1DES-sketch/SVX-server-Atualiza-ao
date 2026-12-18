@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""ProtoRadio v6.1 - tom de teste no TX do Master (3 bips de 1 kHz, uns 3 segundos).
+
+Funciona com o repetidor desativado: toca direto na placa, solta o PTT e nao reativa nada.
+  repeater-audio-test         volume do painel + tom
+  repeater-audio-test reset   antes, religa a placa USB do Master por software
+"""
+import fcntl, json, math, struct, subprocess, sys, time, wave
+from pathlib import Path
+
+PTT = Path("/sys/class/gpio/gpio534/value")
+WAV = Path("/run/repeater-audio-test.wav")
+
+
+def run(*cmd, timeout=40):
+    try:
+        return subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as error:
+        return subprocess.CompletedProcess(cmd, 1, "", str(error))
+
+
+def ptt(value):
+    PTT.write_text(value)
+
+
+def make_tone():
+    rate, frames = 48000, bytearray()
+    for _ in range(3):
+        for i in range(int(rate * 0.6)):
+            s = int(16000 * math.sin(2 * math.pi * 1000 * i / rate))
+            frames += struct.pack("<hh", s, s)
+        frames += bytes(4 * int(rate * 0.25))
+    with wave.open(str(WAV), "wb") as out:
+        out.setnchannels(2); out.setsampwidth(2); out.setframerate(rate); out.writeframes(bytes(frames))
+
+
+def reset_card(card):
+    node = Path(f"/sys/class/sound/card{card}/device").resolve()
+    while node != node.parent and not ((node / "authorized").exists() and (node / "idVendor").exists()):
+        node = node.parent
+    switch = node / "authorized"
+    if not switch.exists():
+        return "placa USB nao localizada para religar"
+    try:
+        switch.write_text("0")
+        time.sleep(2)
+    finally:
+        switch.write_text("1")
+    time.sleep(3)
+    return "placa USB religada"
+
+
+def card_number():
+    return str(json.loads(Path("/etc/repeater/config.json").read_text(encoding="utf-8")).get("master_audio_card_number", ""))
+
+
+def main():
+    lock = open("/run/repeater-audio-test.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return {"ok": False, "message": "Ja existe um teste em andamento."}
+    steps = []
+    active = run("systemctl", "is-active", "--quiet", "svxlink").returncode == 0
+    run("systemctl", "stop", "svxlink")
+    try:
+        make_tone()
+        found = run("/usr/local/bin/repeater-resolve-master-audio")
+        if found.returncode == 0 and "reset" in sys.argv[1:] and card_number():
+            steps.append(reset_card(card_number()))
+            found = run("/usr/local/bin/repeater-resolve-master-audio")
+        if found.returncode != 0 or not card_number():
+            return {"ok": False, "message": "Placa do Master nao encontrada. " + found.stderr.strip()[-200:], "steps": steps}
+        try:
+            ptt("1")
+            time.sleep(0.5)
+            play = run("aplay", "-q", "-D", f"plughw:{card_number()},0", str(WAV), timeout=10)
+        finally:
+            ptt("0")
+        if play.returncode != 0:
+            return {"ok": False, "message": "A placa recusou o audio: " + play.stderr.strip()[-200:], "steps": steps}
+        return {"ok": True, "message": f"Tom enviado pela placa {card_number()} com PTT ligado.", "steps": steps}
+    except OSError as error:
+        return {"ok": False, "message": f"Falha no teste: {error}", "steps": steps}
+    finally:
+        WAV.unlink(missing_ok=True)
+        if active:
+            run("systemctl", "start", "svxlink")
+
+
+if __name__ == "__main__":
+    print(json.dumps(main(), ensure_ascii=False))

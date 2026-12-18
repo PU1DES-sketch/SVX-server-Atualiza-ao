@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Validate and atomically store the ProtoRadio MultiLink lab configuration.
+
+This deliberately does not start services or alter SvxLink routing. It only
+stores a validated configuration that will be consumed by a later RF stage.
+"""
+
+import json
+import os
+import re
+import sys
+import tempfile
+import grp
+
+TARGET = "/etc/repeater/links.json"
+LINK_IDS = ("link1", "link2", "link3")
+
+
+def master_reserved_gpio() -> set[str]:
+    """Return sysfs GPIO numbers already owned by the production repeater."""
+    reserved: set[str] = set()
+    try:
+        with open("/etc/repeater/config.json", "r", encoding="utf-8") as handle:
+            cooler = str(json.load(handle).get("gpio_cooler", ""))
+            if cooler.isdigit():
+                reserved.add(cooler)
+    except (OSError, json.JSONDecodeError):
+        pass
+    try:
+        with open("/etc/svxlink/svxlink.conf", "r", encoding="utf-8") as handle:
+            text_config = handle.read()
+        # So as secoes do Master: os pinos dos proprios Links ativos nao contam.
+        for section in ("Rx1", "Tx1"):
+            match = re.search(r"^\[" + section + r"\]\s*$(.*?)(?=^\[|\Z)", text_config, re.M | re.S)
+            if match:
+                reserved.update(re.findall(r"^(?:GPIO_SQL_PIN|PTT_PIN)\s*=\s*!?gpio(\d+)", match.group(1), re.M))
+    except OSError:
+        pass
+    return reserved
+
+
+def master_audio_identity() -> str:
+    """Return the persistent USB path reserved by the production Master."""
+    try:
+        with open("/etc/repeater/config.json", "r", encoding="utf-8") as handle:
+            value = json.load(handle).get("master_audio_identity", "")
+            return value.strip() if isinstance(value, str) else ""
+    except (OSError, json.JSONDecodeError):
+        return ""
+
+
+def fail(message: str) -> None:
+    print(message, file=sys.stderr)
+    sys.exit(1)
+
+
+def text(value: object, maximum: int, field: str) -> str:
+    if not isinstance(value, str):
+        fail(f"{field} invalido")
+    value = value.strip()
+    if len(value) > maximum or "\n" in value or "\r" in value:
+        fail(f"{field} invalido")
+    return value
+
+
+def integer(value: object, minimum: int, maximum: int, field: str) -> int:
+    if isinstance(value, bool):
+        fail(f"{field} invalido")
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        fail(f"{field} invalido")
+    if not minimum <= value <= maximum:
+        fail(f"{field} fora do limite")
+    return value
+
+
+def boolean(value: object, field: str) -> bool:
+    if not isinstance(value, bool):
+        fail(f"{field} invalido")
+    return value
+
+
+def clean_link(item: object, expected_id: str) -> dict:
+    if not isinstance(item, dict) or item.get("id") != expected_id:
+        fail("estrutura de link invalida")
+    gpio_re = re.compile(r"^(|[0-9]{3})$")
+    result = {
+        "id": expected_id,
+        "enabled": boolean(item.get("enabled"), "enabled"),
+        "name": text(item.get("name"), 32, "nome"),
+        "frequency": text(item.get("frequency"), 24, "frequencia"),
+        "audio_device": text(item.get("audio_device"), 96, "audio_device"),
+        "audio_card_id": text(item.get("audio_card_id"), 96, "audio_card_id"),
+        "audio_identity": text(item.get("audio_identity", ""), 160, "audio_identity"),
+        "cos_gpio": text(item.get("cos_gpio"), 3, "cos_gpio"),
+        "ptt_gpio": text(item.get("ptt_gpio"), 3, "ptt_gpio"),
+        "input_gain": integer(item.get("input_gain"), 0, 100, "input_gain"),
+        "output_volume": integer(item.get("output_volume"), 0, 100, "output_volume"),
+        "tot_seconds": integer(item.get("tot_seconds"), 10, 600, "tot_seconds"),
+        # Master <-> Link é sempre ligado. Opções de rota do Link:
+        "link_to_links": boolean(item.get("link_to_links", False), "link_to_links"),
+        "link_to_network": boolean(item.get("link_to_network", True), "link_to_network"),
+        "cos_active_low": boolean(item.get("cos_active_low", False), "cos_active_low"),
+    }
+    if not gpio_re.match(result["cos_gpio"]) or not gpio_re.match(result["ptt_gpio"]):
+        fail("GPIO invalido")
+    if result["cos_gpio"] and result["cos_gpio"] == result["ptt_gpio"]:
+        fail("COS e PTT do mesmo link nao podem usar o mesmo GPIO")
+    return result
+
+
+def main() -> None:
+    if len(sys.argv) != 2:
+        fail("uso: repeater-multilink-save ARQUIVO_JSON")
+    try:
+        with open(sys.argv[1], "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, json.JSONDecodeError) as error:
+        fail(f"nao foi possivel ler configuracao: {error}")
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        fail("versao de configuracao invalida")
+    links = data.get("links")
+    if not isinstance(links, list) or len(links) != len(LINK_IDS):
+        fail("quantidade de links invalida")
+    cleaned_links = [clean_link(item, link_id) for item, link_id in zip(links, LINK_IDS)]
+    assigned_gpio = set()
+    assigned_audio = set()
+    reserved_gpio = master_reserved_gpio()
+    reserved_audio = master_audio_identity()
+    for link in cleaned_links:
+        for gpio in (link["cos_gpio"], link["ptt_gpio"]):
+            if gpio and gpio in reserved_gpio:
+                fail("GPIO reservado pelo Repetidor Master")
+            if gpio and gpio in assigned_gpio:
+                fail("um GPIO nao pode ser usado por mais de um Link")
+            assigned_gpio.add(gpio)
+        identity = link["audio_identity"] or link["audio_device"]
+        if identity:
+            if reserved_audio and identity == reserved_audio:
+                fail("a placa de audio selecionada pertence ao Repetidor Master")
+            if identity in assigned_audio:
+                fail("uma placa de audio nao pode ser atribuida a mais de um Link")
+            assigned_audio.add(identity)
+    result = {"schema_version": 1, "links": cleaned_links}
+    os.makedirs(os.path.dirname(TARGET), mode=0o755, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".links-", dir=os.path.dirname(TARGET), text=True)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(result, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chown(temporary, 0, grp.getgrnam("www-data").gr_gid)
+        os.chmod(temporary, 0o660)
+        os.replace(temporary, TARGET)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    print("Configuracao MultiLink salva. Nenhuma rota RF foi ativada.")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Report audio interfaces and safe GPIO choices for the MultiLink bench UI.
+
+The script is read-only.  It deliberately does not export, toggle or reserve
+any GPIO, and never changes ALSA or SvxLink configuration.
+"""
+
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+
+def read_text(path: str) -> str:
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def card_links(directory: str) -> dict[int, list[str]]:
+    result: dict[int, list[str]] = {}
+    try:
+        entries = list(Path(directory).iterdir())
+    except OSError:
+        return result
+    for entry in entries:
+        try:
+            target = os.path.realpath(entry)
+        except OSError:
+            continue
+        match = re.search(r"controlC(\d+)$", target)
+        if match:
+            result.setdefault(int(match.group(1)), []).append(str(entry))
+    return result
+
+
+def preferred_path(paths: list[str]) -> str:
+    """Choose the physical USB1 path instead of its duplicate USB2 alias."""
+    return next((path for path in paths if "usb-usb-0:" in path), sorted(paths)[0]) if paths else ""
+
+
+def audio_cards() -> list[dict]:
+    cards_text = read_text("/proc/asound/cards")
+    descriptions = read_text("/proc/asound/cards").splitlines()
+    by_id = card_links("/dev/snd/by-id")
+    by_path = card_links("/dev/snd/by-path")
+    result = []
+    for position, line in enumerate(descriptions):
+        match = re.match(r"^\s*(\d+)\s+\[([^\]]+)\]\:\s*(.+)$", line)
+        if not match:
+            continue
+        number = int(match.group(1))
+        card_id = match.group(2).strip()
+        label = match.group(3).strip()
+        detail = descriptions[position + 1].strip() if position + 1 < len(descriptions) else ""
+        pcm_prefix = f"/dev/snd/pcmC{number}D0"
+        has_playback = Path(pcm_prefix + "p").exists()
+        has_capture = Path(pcm_prefix + "c").exists()
+        # Cheap USB interfaces frequently share the same vendor/product ID,
+        # making by-id collide. The physical USB port path is unique and is
+        # therefore the safer identity for a fixed Master or Link role.
+        persistent = preferred_path(by_path.get(number, [])) or preferred_path(by_id.get(number, []))
+        result.append({
+            "number": number,
+            "id": card_id,
+            "label": label,
+            "detail": detail,
+            "device": f"plughw:{number},0",
+            "identity": persistent,
+            "has_capture": has_capture,
+            "has_playback": has_playback,
+            "is_usb": bool(by_id.get(number) or by_path.get(number)) and "usb" in " ".join(by_id.get(number, []) + by_path.get(number, [])).lower(),
+        })
+    return result
+
+
+def used_master_pins() -> set[int]:
+    pins: set[int] = set()
+    config = read_text("/etc/repeater/config.json")
+    try:
+        cooler = json.loads(config).get("gpio_cooler", "")
+        if str(cooler).isdigit():
+            pins.add(int(cooler))
+    except json.JSONDecodeError:
+        pass
+    svx = read_text("/etc/svxlink/svxlink.conf")
+    # So as secoes do Master: os pinos dos proprios Links ativos continuam no menu.
+    for section in ("Rx1", "Tx1"):
+        match = re.search(r"^\[" + section + r"\]\s*$(.*?)(?=^\[|\Z)", svx, re.M | re.S)
+        if match:
+            for value in re.findall(r"^(?:GPIO_SQL_PIN|PTT_PIN)\s*=\s*!?gpio(\d+)", match.group(1), re.M):
+                pins.add(int(value))
+    return pins
+
+
+def gpio_choices() -> list[dict]:
+    # GPIO sysfs numbering on this Raspberry Pi starts at 512.  Avoid I2C,
+    # UART, SPI and the Master pins so the bench operator only sees sensible
+    # choices from the 40-pin header.
+    base_text = read_text("/sys/class/gpio/gpiochip512/base").strip()
+    base = int(base_text) if base_text.isdigit() else 512
+    reserved = used_master_pins()
+    # So pinos que nascem em 0 V (pull-down no boot) e sem funcao especial.
+    # Fora: BCM0-8 (pull-up no boot), I2C, UART (console serial) e SPI.
+    # BCM -> pino fisico do conector de 40 pinos.
+    bcm_lines = {17: 11, 27: 13, 24: 18, 25: 22, 12: 32, 13: 33, 19: 35, 16: 36, 26: 37, 20: 38, 21: 40}
+    choices = []
+    for line, header_pin in bcm_lines.items():
+        gpio = base + line
+        if gpio in reserved:
+            continue
+        choices.append({"value": str(gpio), "label": f"Pino {header_pin} - GPIO {gpio} (BCM {line})"})
+    return choices
+
+
+def current_master(cards: list[dict]) -> dict:
+    svx = read_text("/etc/svxlink/svxlink.conf")
+    match = re.search(r"^AUDIO_DEV\s*=\s*alsa:([^\s#]+)", svx, re.MULTILINE)
+    device = match.group(1) if match else ""
+    number_match = re.search(r"(?:plug)?hw:(\d+),", device)
+    number = int(number_match.group(1)) if number_match else None
+    selected = next((card for card in cards if card["number"] == number), None)
+    return {"device": device, "card": selected}
+
+
+def main() -> None:
+    if len(sys.argv) != 2 or sys.argv[1] != "scan":
+        raise SystemExit("uso: repeater-multilink-hardware scan")
+    cards = audio_cards()
+    print(json.dumps({
+        "cards": cards,
+        "gpio_choices": gpio_choices(),
+        "reserved_gpio": sorted(used_master_pins()),
+        "master": current_master(cards),
+    }, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

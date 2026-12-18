@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Local-only health monitor for ProtoRadio."""
+import json
+import subprocess
+import time
+from datetime import datetime
+from pathlib import Path
+
+STATUS_FILE = Path('/var/www/html/repeater/status.json')
+LOG_FILE = Path('/var/log/repeater-selfheal.log')
+STATE_FILE = Path('/var/lib/repeater/selfheal/state.json')
+STATUS_STALE_SEC = 180
+AUDIO_RETRY_COOLDOWN_SEC = 900
+
+def log(message):
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with LOG_FILE.open('a', encoding='utf-8') as handle:
+        handle.write(f'{datetime.now():%F %T} {message}\n')
+
+def run(command, timeout=30):
+    return subprocess.run(command, text=True, capture_output=True, timeout=timeout)
+
+def active(unit):
+    return subprocess.run(['systemctl', 'is-active', '--quiet', unit]).returncode == 0
+
+def restart(unit):
+    result = run(['systemctl', 'restart', unit], timeout=45)
+    if result.returncode == 0:
+        log(f'servico reiniciado: {unit}')
+        return True
+    log(f'falha ao reiniciar {unit}: {(result.stderr or result.stdout).strip()}')
+    return False
+
+def fresh(path, max_age):
+    try:
+        return time.time() - path.stat().st_mtime <= max_age
+    except FileNotFoundError:
+        return False
+
+def usb_audio_present():
+    try:
+        cards = Path('/proc/asound/cards').read_text(encoding='utf-8', errors='ignore')
+    except OSError:
+        return False
+    return 'USB-Audio' in cards or 'USB Audio Device' in cards
+
+def load_state():
+    try:
+        return json.loads(STATE_FILE.read_text(encoding='utf-8'))
+    except Exception:
+        return {'last_audio_recovery': 0}
+
+def recover_usb_audio():
+    log('placa de audio USB ausente; tentando recuperar ALSA local')
+    if active('svxlink'):
+        run(['systemctl', 'stop', 'svxlink'], timeout=40)
+    run(['modprobe', '-r', 'snd_usb_audio'], timeout=25)
+    run(['modprobe', 'snd_usb_audio'], timeout=25)
+    time.sleep(4)
+    if usb_audio_present():
+        log('placa de audio USB recuperada')
+        restart('svxlink')
+    else:
+        log('placa de audio USB continua ausente; radio local preservado sem reboot')
+
+def main():
+    state = load_state()
+    if not fresh(STATUS_FILE, STATUS_STALE_SEC):
+        log('monitor de status sem atualizacao; reiniciando apenas status.service')
+        restart('status.service')
+    if not active('svxlink') and not Path('/etc/repeater/tx_disabled').exists():
+        log('svxlink inativo; tentando reiniciar apenas o SvxLink')
+        restart('svxlink')
+    if not usb_audio_present():
+        now = int(time.time())
+        if now - int(state.get('last_audio_recovery', 0)) >= AUDIO_RETRY_COOLDOWN_SEC:
+            state['last_audio_recovery'] = now
+            recover_usb_audio()
+        else:
+            log('placa de audio USB ausente; aguardando proxima tentativa local')
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps(state), encoding='utf-8')
+
+if __name__ == '__main__':
+    main()

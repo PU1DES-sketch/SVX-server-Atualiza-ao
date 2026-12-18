@@ -1,6 +1,12 @@
 {
-  "latest": "6.0",
+  "latest": "6.1",
   "releases": {
+    "6.1": {
+      "title": "Volume do TX corrigido, tom de teste e 3 Links",
+      "description": "Aplica o volume do painel na placa USB sempre que o SvxLink inicia (antes so ao salvar, e a placa podia ficar muda). Novo botao TESTAR AUDIO DO TX, que funciona mesmo com o repetidor desativado. Com uma unica placa USB, ela e reconhecida sozinha. Traz o modelo com Master + 3 Links, que entram desligados. Nao mexe em Wi-Fi, senhas, indicativo nem acesso tecnico, e nao reativa repetidor desativado. Reinicia o SvxLink uma vez.",
+      "package_url": "https://raw.githubusercontent.com/PU1DES-sketch/SVX-server-Atualiza-ao/main/releases/v6.1.tar.gz",
+      "sha256": "0820528f4b1b9c68918f82c11f21f28f39c3b22c48c1176da05f993aa23fc19f"
+    },
     "6.0": {
       "title": "Modelo com Master + 3 Links",
       "description": "Base nova com 3 Links de radio. PTT e COS ficam em 0 V no repouso e acionam em 3,3 V. Inclui DESATIVAR REPETIDOR (solta o PTT do Master e dos Links), HIBERNANDO no servidor, vigia de rede, autocura e bip corrigido. Corrige o erro ao salvar os Links pela segunda vez. Nao ativa nenhum Link sozinha. Reinicia o SvxLink uma vez.",
