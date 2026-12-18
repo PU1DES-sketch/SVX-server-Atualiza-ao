@@ -1,6 +1,12 @@
 {
-  "latest": "5.17",
+  "latest": "6.0",
   "releases": {
+    "6.0": {
+      "title": "Modelo com Master + 3 Links",
+      "description": "Base nova com 3 Links de radio. PTT e COS ficam em 0 V no repouso e acionam em 3,3 V. Inclui DESATIVAR REPETIDOR (solta o PTT do Master e dos Links), HIBERNANDO no servidor, vigia de rede, autocura e bip corrigido. Corrige o erro ao salvar os Links pela segunda vez. Nao ativa nenhum Link sozinha. Reinicia o SvxLink uma vez.",
+      "package_url": "https://raw.githubusercontent.com/PU1DES-sketch/SVX-server-Atualiza-ao/main/releases/v6.0.tar.gz",
+      "sha256": "e35ffc6140b03c6588e25adaede021d67b0a2717550a341c0140665c2ba553f6"
+    },
     "5.17": {
       "title": "Repetidor desativado aparece como HIBERNANDO",
       "description": "O repetidor avisa o servidor a cada minuto se esta normal ou desativado pelo painel. Quando esta desativado, o servidor mostra HIBERNANDO em vez de OFFLINE. OFFLINE fica so para quem nao da sinal. Inclui o botao DESATIVAR REPETIDOR da 5.16 para quem ainda nao tem. Nao reinicia o SvxLink, a rede nem o Raspberry, e nao reativa o repetidor.",
